@@ -532,8 +532,12 @@ async fn tunnel_reports_proxy_status() {
         assert_eq!(err.is_proxy_auth(), status.as_u16() == 407);
         assert_eq!(err.proxy_connect_status(), Some(status));
         assert_eq!(err.status(), None);
-        let values: Vec<_> = err.proxy_connect_headers().unwrap()
-            .get_all("x-proxy-error").iter().collect();
+        let values: Vec<_> = err
+            .proxy_connect_headers()
+            .unwrap()
+            .get_all("x-proxy-error")
+            .iter()
+            .collect();
         assert_eq!(values, ["one", "two"]);
     }
 }

@@ -201,10 +201,7 @@ where
             return Err(TunnelError::ResponseTooLarge);
         }
 
-        let n = conn
-            .read(&mut buf[len..])
-            .await
-            .map_err(TunnelError::Io)?;
+        let n = conn.read(&mut buf[len..]).await.map_err(TunnelError::Io)?;
         if n == 0 {
             return Err(TunnelError::TunnelUnexpectedEof);
         }

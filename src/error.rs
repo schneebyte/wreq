@@ -250,7 +250,8 @@ impl Error {
     /// This is distinct from [Self::status], which reports origin response status errors.
     /// No status is available when the connection failed before a proxy responded.
     pub fn proxy_connect_status(&self) -> Option<StatusCode> {
-        self.proxy_connect_rejection().and_then(|response| response.status)
+        self.proxy_connect_rejection()
+            .and_then(|response| response.status)
     }
 
     /// Returns headers from a rejected HTTP CONNECT response.
@@ -258,7 +259,8 @@ impl Error {
     /// Values are untrusted proxy data and may contain sensitive information.
     /// They are not included in the error's Debug or Display output.
     pub fn proxy_connect_headers(&self) -> Option<&http::HeaderMap> {
-        self.proxy_connect_rejection().map(|response| &response.headers)
+        self.proxy_connect_rejection()
+            .map(|response| &response.headers)
     }
 
     fn proxy_connect_rejection(&self) -> Option<&crate::conn::proxy::tunnel::TunnelRejection> {
@@ -623,7 +625,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
             let mut headers = http::HeaderMap::new();
-            headers.append("x-proxy-error", http::HeaderValue::from_static("private-value"));
+            headers.append(
+                "x-proxy-error",
+                http::HeaderValue::from_static("private-value"),
+            );
             let err = Error::request(ProxyConnect(Box::new(TunnelError::Rejected(
                 TunnelRejection {
                     status: Some(status),
@@ -633,7 +638,10 @@ mod tests {
             assert_eq!(err.is_proxy_auth(), status.as_u16() == 407);
             assert_eq!(err.proxy_connect_status(), Some(status));
             assert_eq!(err.status(), None);
-            assert_eq!(err.proxy_connect_headers().unwrap()["x-proxy-error"], "private-value");
+            assert_eq!(
+                err.proxy_connect_headers().unwrap()["x-proxy-error"],
+                "private-value"
+            );
             assert!(!format!("{err:?}").contains("private-value"));
             assert!(!format!("{err}").contains("private-value"));
         }
