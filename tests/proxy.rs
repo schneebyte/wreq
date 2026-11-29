@@ -496,36 +496,46 @@ async fn tunnel_includes_user_agent() {
 
 #[tokio::test]
 async fn tunnel_reports_proxy_status() {
-    let url = "https://hyper.rs.local/prox";
+    for status in [
+        http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        http::StatusCode::PAYMENT_REQUIRED,
+        http::StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let url = "https://hyper.rs.local/prox";
 
-    let server = server::http(move |req| {
-        assert_eq!(req.method(), "CONNECT");
-        assert_eq!(req.uri(), "hyper.rs.local:443");
+        let server = server::http(move |req| {
+            assert_eq!(req.method(), "CONNECT");
+            assert_eq!(req.uri(), "hyper.rs.local:443");
 
-        async {
-            // reject the tunnel with a status callers can tell apart
-            let mut res = http::Response::default();
-            *res.status_mut() = http::StatusCode::PAYMENT_REQUIRED;
-            res
-        }
-    });
+            async move {
+                let mut res = http::Response::default();
+                *res.status_mut() = status;
+                res.headers_mut()
+                    .append("x-proxy-error", http::HeaderValue::from_static("one"));
+                res.headers_mut()
+                    .append("x-proxy-error", http::HeaderValue::from_static("two"));
+                res
+            }
+        });
 
-    let proxy = format!("http://{}", server.addr());
+        let proxy = format!("http://{}", server.addr());
+        let err = Client::builder()
+            .proxy(wreq::Proxy::https(&proxy).unwrap())
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap_err();
 
-    let err = Client::builder()
-        .proxy(wreq::Proxy::https(&proxy).unwrap())
-        .build()
-        .unwrap()
-        .get(url)
-        .send()
-        .await
-        .unwrap_err();
-
-    let err = support::error::inspect(err).pop().unwrap();
-    assert!(
-        err.contains("unsuccessful (status 402)"),
-        "proxy status expected, got: {err:?}"
-    );
+        assert!(err.is_proxy_connect(), "{err:?}");
+        assert_eq!(err.is_proxy_auth(), status.as_u16() == 407);
+        assert_eq!(err.proxy_connect_status(), Some(status));
+        assert_eq!(err.status(), None);
+        let values: Vec<_> = err.proxy_connect_headers().unwrap()
+            .get_all("x-proxy-error").iter().collect();
+        assert_eq!(values, ["one", "two"]);
+    }
 }
 
 #[tokio::test]
