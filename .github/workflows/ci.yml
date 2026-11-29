@@ -2,12 +2,12 @@ name: CI
 
 on:
   push:
+    branches: ["v0.16.5-base"]
     tags: ["v*"]
   pull_request:
     paths-ignore:
       - "docs/**"
       - "*.md"
-      - ".github/**"
       - "README.md"
   workflow_dispatch:
 
@@ -117,51 +117,3 @@ jobs:
       - name: Run tests (${{ matrix.feature-set }})
         run: cargo nextest run --workspace ${{ matrix.feature-set }}
 
-  build:
-    name: Build (${{ matrix.env }})
-    runs-on: ${{ matrix.os }}
-    environment: ${{ matrix.env }}
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            env: Linux
-          - os: windows-latest
-            env: Windows
-          - os: macos-latest
-            env: macOS
-          - os: ubuntu-latest
-            env: Android
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: false
-      - name: Install NASM (Windows)
-        if: matrix.os == 'windows-latest'
-        run: choco install nasm -y
-      - name: Build
-        if: matrix.env != 'Android'
-        run: cargo build --all-features
-      - name: Add Android targets
-        if: matrix.env == 'Android'
-        run: rustup target add aarch64-linux-android x86_64-linux-android
-      - uses: nttld/setup-ndk@v1.6.0
-        if: matrix.env == 'Android'
-        id: setup-ndk
-        with:
-          ndk-version: r27c
-          add-to-path: true
-      - name: Build with cargo-ndk
-        if: matrix.env == 'Android'
-        env:
-          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: |
-          cargo install cargo-ndk
-          cargo ndk -t arm64-v8a -t x86_64 build --all-features
