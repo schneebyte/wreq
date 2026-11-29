@@ -245,6 +245,37 @@ impl Error {
         false
     }
 
+    /// Returns the status of a rejected HTTP CONNECT response, if available.
+    ///
+    /// This is distinct from [Self::status], which reports origin response status errors.
+    /// No status is available when the connection failed before a proxy responded.
+    pub fn proxy_connect_status(&self) -> Option<StatusCode> {
+        self.proxy_connect_rejection()
+            .and_then(|response| response.status)
+    }
+
+    /// Returns headers from a rejected HTTP CONNECT response.
+    ///
+    /// Values are untrusted proxy data and may contain sensitive information.
+    /// They are not included in the error's Debug or Display output.
+    pub fn proxy_connect_headers(&self) -> Option<&http::HeaderMap> {
+        self.proxy_connect_rejection()
+            .map(|response| &response.headers)
+    }
+
+    fn proxy_connect_rejection(&self) -> Option<&crate::conn::proxy::tunnel::TunnelRejection> {
+        use crate::conn::proxy::tunnel::TunnelError;
+
+        let mut source = self.source();
+        while let Some(err) = source {
+            if let Some(TunnelError::Rejected(response)) = err.downcast_ref::<TunnelError>() {
+                return Some(response);
+            }
+            source = err.source();
+        }
+        None
+    }
+
     /// Returns `true` for a 407 response to HTTP CONNECT or a SOCKS5 authentication error.
     ///
     /// With the `socks` feature, the SOCKS5 cases are missing required credentials, rejected
@@ -253,15 +284,13 @@ impl Error {
     pub fn is_proxy_auth(&self) -> bool {
         #[cfg(feature = "socks")]
         use crate::conn::proxy::socks::SocksError;
-        use crate::conn::proxy::tunnel::TunnelError;
+        if self.proxy_connect_status() == Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED) {
+            return true;
+        }
 
         let mut source = self.source();
 
         while let Some(err) = source {
-            if let Some(TunnelError::ProxyAuthRequired) = err.downcast_ref::<TunnelError>() {
-                return true;
-            }
-
             #[cfg(feature = "socks")]
             if let Some(SocksError::Socks(
                 tokio_socks::Error::PasswordAuthFailure(_)
@@ -589,15 +618,33 @@ mod tests {
 
     #[test]
     fn is_proxy_auth() {
-        use crate::conn::proxy::tunnel::TunnelError;
+        use crate::conn::proxy::tunnel::{TunnelError, TunnelRejection};
 
-        let err = Error::request(ProxyConnect(Box::new(TunnelError::ProxyAuthRequired)));
-        assert!(err.is_proxy_auth());
-
-        let err = Error::request(ProxyConnect(Box::new(TunnelError::TunnelUnsuccessful(
-            Some(503),
-        ))));
-        assert!(!err.is_proxy_auth());
+        for status in [
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.append(
+                "x-proxy-error",
+                http::HeaderValue::from_static("private-value"),
+            );
+            let err = Error::request(ProxyConnect(Box::new(TunnelError::Rejected(
+                TunnelRejection {
+                    status: Some(status),
+                    headers,
+                },
+            ))));
+            assert_eq!(err.is_proxy_auth(), status.as_u16() == 407);
+            assert_eq!(err.proxy_connect_status(), Some(status));
+            assert_eq!(err.status(), None);
+            assert_eq!(
+                err.proxy_connect_headers().unwrap()["x-proxy-error"],
+                "private-value"
+            );
+            assert!(!format!("{err:?}").contains("private-value"));
+            assert!(!format!("{err}").contains("private-value"));
+        }
     }
 
     #[cfg(feature = "socks")]

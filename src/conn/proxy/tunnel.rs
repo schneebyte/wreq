@@ -3,8 +3,7 @@ use std::{
     task::{self, Poll},
 };
 
-use bytes::BytesMut;
-use http::{HeaderMap, HeaderValue, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tower::{BoxError, Service};
 
@@ -36,9 +35,24 @@ pub enum TunnelError {
     Io(std::io::Error),
     Parse(httparse::Error),
     MissingHost,
-    ProxyAuthRequired,
     TunnelUnexpectedEof,
-    TunnelUnsuccessful(Option<u16>),
+    ResponseTooLarge,
+    Rejected(TunnelRejection),
+}
+
+/// Metadata from a rejected HTTP CONNECT response, not an origin response.
+pub struct TunnelRejection {
+    pub(crate) status: Option<StatusCode>,
+    pub(crate) headers: HeaderMap,
+}
+
+impl std::fmt::Debug for TunnelRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelRejection")
+            .field("status", &self.status)
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
 }
 
 impl<C> TunnelConnector<C> {
@@ -177,22 +191,45 @@ where
     conn.write_all(&buf).await.map_err(TunnelError::Io)?;
     conn.flush().await.map_err(TunnelError::Io)?;
 
-    let mut buf = BytesMut::with_capacity(8192);
+    // Bound the bytes retained from a proxy, including an incomplete head.
+    const MAX_RESPONSE_HEAD: usize = 64 * 1024;
+    let mut buf = vec![0; MAX_RESPONSE_HEAD];
+    let mut len = 0;
 
     loop {
-        if conn.read_buf(&mut buf).await.map_err(TunnelError::Io)? == 0 {
+        if len == buf.len() {
+            return Err(TunnelError::ResponseTooLarge);
+        }
+
+        let n = conn.read(&mut buf[len..]).await.map_err(TunnelError::Io)?;
+        if n == 0 {
             return Err(TunnelError::TunnelUnexpectedEof);
         }
+        len += n;
 
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut res = httparse::Response::new(&mut headers);
-        match res.parse(&buf).map_err(TunnelError::Parse)? {
+        match res.parse(&buf[..len]).map_err(TunnelError::Parse)? {
             httparse::Status::Partial => continue,
-            httparse::Status::Complete(_) => match res.code {
-                Some(200) => return Ok(conn),
-                Some(407) => return Err(TunnelError::ProxyAuthRequired),
-                status => return Err(TunnelError::TunnelUnsuccessful(status)),
-            },
+            httparse::Status::Complete(_) => {
+                if res.code == Some(200) {
+                    return Ok(conn);
+                }
+
+                let mut headers = HeaderMap::with_capacity(res.headers.len());
+                for header in res.headers.iter() {
+                    let name = HeaderName::from_bytes(header.name.as_bytes())
+                        .map_err(|_| TunnelError::Parse(httparse::Error::HeaderName))?;
+                    let value = HeaderValue::from_bytes(header.value)
+                        .map_err(|_| TunnelError::Parse(httparse::Error::HeaderValue))?;
+                    headers.append(name, value);
+                }
+
+                return Err(TunnelError::Rejected(TunnelRejection {
+                    status: res.code.and_then(|code| StatusCode::from_u16(code).ok()),
+                    headers,
+                }));
+            }
         }
     }
 }
@@ -203,13 +240,16 @@ impl std::fmt::Display for TunnelError {
 
         match self {
             TunnelError::MissingHost => f.write_str("missing destination host"),
-            TunnelError::ProxyAuthRequired => f.write_str("proxy authorization required"),
             TunnelError::Parse(_) => f.write_str("invalid proxy response"),
             TunnelError::TunnelUnexpectedEof => f.write_str("unexpected end of file"),
-            TunnelError::TunnelUnsuccessful(Some(status)) => {
-                write!(f, "unsuccessful (status {status})")
-            }
-            TunnelError::TunnelUnsuccessful(None) => f.write_str("unsuccessful"),
+            TunnelError::ResponseTooLarge => f.write_str("proxy response head too large"),
+            TunnelError::Rejected(response) => match response.status {
+                Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED) => {
+                    f.write_str("proxy authorization required")
+                }
+                Some(status) => write!(f, "unsuccessful (status {})", status.as_u16()),
+                None => f.write_str("unsuccessful"),
+            },
             TunnelError::ConnectFailed(_) => f.write_str("failed to create underlying connection"),
             TunnelError::Io(_) => f.write_str("io error establishing tunnel"),
         }
